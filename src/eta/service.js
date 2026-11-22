@@ -7,7 +7,16 @@
  *   await svc.connect();        // login
  *   const data = await svc.jadwalSkripsi();
  */
-const { createAxiosInstance, login } = require('./client');
+const fs = require('fs');
+const path = require('path');
+const {
+  createAxiosInstance,
+  login,
+  isLoginPage,
+  applySessionCookie,
+  exportSessionCookie,
+  verifySession,
+} = require('./client');
 const {
   parseJadwalSkripsi,
   parseInformasiSkripsi,
@@ -19,11 +28,20 @@ const {
 const config = require('../config');
 
 class EtaService {
-  constructor(creds = config.credentials) {
+  constructor(creds = config.credentials, opts = {}) {
     this.credentials = creds;
+    this.sessionCookie = opts.sessionCookie !== undefined ? opts.sessionCookie : (config.sessionCookie || '');
+    this.sessionFile = opts.sessionFile !== undefined ? opts.sessionFile : config.sessionFile;
+    this.baseUrl = opts.baseUrl || config.baseUrl;
     this.client = null;
     this.connected = false;
+    this.authMode = null;
     this.lastLoginAt = null;
+    this.lastKeepAliveAt = null;
+    this.lastError = null;
+    this._connectingPromise = null;
+    this._keepAliveTimer = null;
+    this._lastSavedCookie = '';
 
     // Cache jadwal e-room (karena berukuran ~2MB dengan 3000+ event)
     this._eroomJadwalCache = null;
@@ -32,16 +50,146 @@ class EtaService {
     this._eroomIdentity = null;
   }
 
-  /** Login ke sistem dan siapkan session. */
-  async connect() {
-    if (this.connected && this.client) return true;
-    const client = createAxiosInstance();
-    const ok = await login(client, this.credentials);
-    if (!ok) throw new Error('Login gagal: kredensial salah atau akses ditolak');
+  _loadCookieFile() {
+    if (!this.sessionFile) return '';
+    try {
+      const raw = fs.readFileSync(this.sessionFile, 'utf8').trim();
+      if (!raw) return '';
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw);
+        return typeof parsed?.cookie === 'string' ? parsed.cookie.trim() : '';
+      }
+      return raw;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  _saveCookieFile(cookieStr) {
+    const clean = typeof cookieStr === 'string' ? cookieStr.trim() : '';
+    if (!this.sessionFile || !clean || clean === this._lastSavedCookie) return;
+    try {
+      fs.mkdirSync(path.dirname(this.sessionFile), { recursive: true });
+      fs.writeFileSync(
+        this.sessionFile,
+        JSON.stringify({ cookie: clean, updatedAt: new Date().toISOString() }, null, 2),
+        { encoding: 'utf8', mode: 0o600 }
+      );
+      this._lastSavedCookie = clean;
+    } catch (_) {}
+  }
+
+  hasStoredSession() {
+    return Boolean(this.sessionCookie || this._loadCookieFile());
+  }
+
+  /** Pasang cookie session manual dari browser dan verifikasi sebelum mengganti session aktif. */
+  async setSessionCookie(rawCookie) {
+    if (typeof rawCookie !== 'string' || !rawCookie.trim()) {
+      throw new Error('Format cookie session kosong atau tidak valid');
+    }
+    const client = createAxiosInstance(this.baseUrl, {
+      onCookieUpdate: (c) => this._saveCookieFile(c),
+    });
+    const count = applySessionCookie(client, rawCookie, this.baseUrl);
+    if (count === 0) {
+      throw new Error('Format cookie session kosong atau tidak valid');
+    }
+    const valid = await verifySession(client);
+    if (!valid) {
+      const msg = 'Cookie session e-TA tidak valid atau sudah kadaluarsa. Login ulang di browser lalu perbarui E_TA_COOKIE atau POST /api/session.';
+      this.lastError = msg;
+      throw new Error(msg);
+    }
+    const currentCookie = exportSessionCookie(client, this.baseUrl) || rawCookie.trim();
+    this.sessionCookie = currentCookie;
     this.client = client;
     this.connected = true;
+    this.authMode = 'cookie';
     this.lastLoginAt = new Date().toISOString();
+    this.lastError = null;
+    this._saveCookieFile(currentCookie);
     return true;
+  }
+
+  /** Login ke sistem dan siapkan session (prioritaskan cookie tersimpan/manual bila tersedia). */
+  async connect() {
+    if (this.connected && this.client) return true;
+    if (this._connectingPromise) return this._connectingPromise;
+
+    this._connectingPromise = (async () => {
+      try {
+        const candidates = [];
+        const fileCookie = this._loadCookieFile();
+        if (fileCookie) candidates.push(fileCookie);
+        if (this.sessionCookie && !candidates.includes(this.sessionCookie)) {
+          candidates.push(this.sessionCookie);
+        }
+
+        if (candidates.length > 0) {
+          let lastErr = null;
+          for (const candidate of candidates) {
+            try {
+              return await this.setSessionCookie(candidate);
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          throw lastErr;
+        }
+
+        const client = createAxiosInstance(this.baseUrl, {
+          onCookieUpdate: (c) => this._saveCookieFile(c),
+        });
+        const ok = await login(client, this.credentials);
+        if (!ok) throw new Error('Login gagal: kredensial salah atau akses ditolak');
+        this.client = client;
+        this.connected = true;
+        this.authMode = 'credentials';
+        this.lastLoginAt = new Date().toISOString();
+        this.lastError = null;
+        return true;
+      } catch (e) {
+        this.lastError = e.message;
+        throw e;
+      } finally {
+        this._connectingPromise = null;
+      }
+    })();
+
+    return this._connectingPromise;
+  }
+
+  /** Ping ringan ke e-TA agar sesi Laravel tetap diperpanjang dan tersimpan ke disk. */
+  async keepAliveOnce() {
+    if (!this.connected || !this.client) return false;
+    const ok = await verifySession(this.client);
+    if (!ok) {
+      this.connected = false;
+      this.lastError = 'Session e-TA kadaluarsa saat keep-alive. Login ulang di browser lalu perbarui cookie via POST /api/session atau E_TA_COOKIE.';
+      return false;
+    }
+    this.lastKeepAliveAt = new Date().toISOString();
+    this._saveCookieFile(exportSessionCookie(this.client, this.baseUrl));
+    return true;
+  }
+
+  startKeepAlive(intervalMs = config.sessionKeepAliveMs) {
+    this.stopKeepAlive();
+    if (!intervalMs || intervalMs <= 0) return;
+    this._keepAliveTimer = setInterval(() => {
+      this.keepAliveOnce().catch((e) => console.warn('[session] keep-alive error:', e.message));
+    }, intervalMs);
+    if (typeof this._keepAliveTimer.unref === 'function') {
+      this._keepAliveTimer.unref();
+    }
+  }
+
+  stopKeepAlive() {
+    if (this._keepAliveTimer) {
+      clearInterval(this._keepAliveTimer);
+      this._keepAliveTimer = null;
+    }
   }
 
   /** Pastikan session aktif; jika token kadaluarsa, coba login ulang sekali. */
@@ -55,11 +203,20 @@ class EtaService {
   async _get(path) {
     await this._ensure();
     const res = await this.client.get(path);
-    // Jika ter-redirect ke halaman login, token sudah invalid -> login ulang.
-    if (res.status === 200 && res.data && /Masukkan Akun AIS/i.test(res.data)) {
+    // Jika ter-redirect ke halaman login, session sudah invalid.
+    if (res.status === 200 && isLoginPage(res.data)) {
       this.connected = false;
+      if (this.authMode === 'cookie') {
+        this.lastError = 'Session e-TA kadaluarsa. Login ulang di browser lalu perbarui cookie (E_TA_COOKIE atau POST /api/session).';
+        throw new Error(this.lastError);
+      }
       await this.connect();
       const res2 = await this.client.get(path);
+      if (res2.status === 200 && isLoginPage(res2.data)) {
+        this.connected = false;
+        this.lastError = 'Session e-TA tidak valid atau kadaluarsa';
+        throw new Error(this.lastError);
+      }
       return res2.data;
     }
     return res.data;

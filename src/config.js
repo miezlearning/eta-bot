@@ -1,7 +1,16 @@
 /**
  * Konfigurasi aplikasi untuk API e-TA (e-Tugas Akhir) FT UNMUL
  */
+const path = require('path');
 require('dotenv').config();
+
+const defaultSessionFile = process.env.VERCEL
+  ? ''
+  : path.join(__dirname, '..', 'data', 'eta_session.json');
+const envSessionFile = (process.env.E_TA_SESSION_FILE || '').trim();
+const sessionFile = envSessionFile === 'false' || envSessionFile === 'off'
+  ? ''
+  : (envSessionFile || defaultSessionFile);
 
 module.exports = {
   /** Base URL aplikasi e-TA */
@@ -13,6 +22,15 @@ module.exports = {
     password: process.env.E_TA_PASSWORD || '',
     role: process.env.E_TA_ROLE || 'Mahasiswa',
   },
+
+  /** Cookie session hasil login manual di browser (bypass kebutuhan login otomatis saat Turnstile aktif) */
+  sessionCookie: process.env.E_TA_COOKIE || '',
+  /** Secret opsional untuk mengamankan endpoint POST /api/session */
+  sessionSecret: process.env.E_TA_SESSION_SECRET || '',
+  /** Lokasi penyimpanan cookie session yang sudah ter-rotasi agar bertahan antar restart (kosong = nonaktif) */
+  sessionFile,
+  /** Interval keep-alive session (ms), default 45 menit (0 = nonaktif) */
+  sessionKeepAliveMs: parseInt(process.env.E_TA_KEEPALIVE_MS || '2700000', 10),
 
   /** Server API */
   api: {

@@ -20,6 +20,10 @@ services:
       - E_TA_USERID=${E_TA_USERID:-}
       - E_TA_PASSWORD=${E_TA_PASSWORD:-}
       - E_TA_ROLE=${E_TA_ROLE:-Mahasiswa}
+      - E_TA_COOKIE=${E_TA_COOKIE:-}
+      - E_TA_SESSION_SECRET=${E_TA_SESSION_SECRET:-}
+      - E_TA_SESSION_FILE=${E_TA_SESSION_FILE:-/data/eta_session.json}
+      - E_TA_KEEPALIVE_MS=${E_TA_KEEPALIVE_MS:-2700000}
       - BASE_URL=${BASE_URL:-https://e-office.ft.unmul.ac.id}
       - HTTP_TIMEOUT=${HTTP_TIMEOUT:-15000}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
@@ -31,6 +35,8 @@ services:
       - "3001"
     ports:
       - "${API_PORT:-3001}:3001"
+    volumes:
+      - api-data:/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3001/api/health"]
       interval: 60s
@@ -59,4 +65,5 @@ services:
       - wa-session:/data
 
 volumes:
+  api-data:
   wa-session:

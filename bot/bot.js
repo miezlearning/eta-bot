@@ -29,6 +29,10 @@ function getSvc() {
   return _svc;
 }
 
+function setSvc(svc) {
+  _svc = svc;
+}
+
 // ---------------------------------------------------------------------------
 // Dedup update: Telegram mengirim ulang update yang sama bila webhook tidak
 // segera di-ack; tanpa filter ini antrean menumpuk dan SEMUA command terasa
@@ -1139,6 +1143,7 @@ module.exports = {
   handleUpdate,
   startPolling,
   stopPolling,
+  setSvc,
   parseTarget,
   parseBulanTahun,
   formatJadwalTanggal,

@@ -6,6 +6,7 @@
  *
  * Jalankan: node server.js
  */
+const crypto = require('crypto');
 const express = require('express');
 const config = require('./src/config');
 const { EtaService } = require('./src/eta/service');
@@ -44,7 +45,15 @@ function asyncHandler(fn) {
 }
 
 // --- Bot Telegram (polling otomatis & webhook di VPS/Coolify) ---
-const { handleUpdate, startPolling, stopPolling } = require('./bot/bot');
+const { handleUpdate, startPolling, stopPolling, setSvc } = require('./bot/bot');
+setSvc(svc);
+
+function secretsMatch(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 app.post('/api/webhook', (req, res) => {
   // Verifikasi secret header untuk keamanan (sama dengan api/webhook.js).
@@ -57,23 +66,17 @@ app.post('/api/webhook', (req, res) => {
   handleUpdate(req.body).catch((e) => console.error('[webhook] error:', e.message));
 });
 
-// --- Middleware: pastikan session aktif sebelum semua route di bawah ini ---
-app.use('/api', async (req, res, next) => {
-  try {
-    await svc.connect();
-    next();
-  } catch (e) {
-    res.status(502).json({ error: 'Gagal menghubungkan ke sistem e-TA', detail: e.message });
-  }
-});
-
-// --- Health check ---
+// --- Health check (selalu 200 agar healthcheck Docker & /status tetap terbaca saat session belum aktif) ---
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'e-TA FT Unmul REST API',
     connected: svc.connected,
+    authMode: svc.authMode,
     lastLoginAt: svc.lastLoginAt,
+    lastKeepAliveAt: svc.lastKeepAliveAt,
+    sessionPersisted: Boolean(svc.sessionFile),
+    lastError: svc.lastError,
     notifier: {
       enabled: notifier.enabled,
       intervalMs: config.notifier.intervalMs,
@@ -82,6 +85,53 @@ app.get('/api/health', (req, res) => {
     },
     version: '1.0.0',
   });
+});
+
+// --- Perbarui cookie session manual tanpa restart ---
+app.post('/api/session', async (req, res) => {
+  if (config.sessionSecret) {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerSecret = typeof req.headers['x-session-secret'] === 'string' ? req.headers['x-session-secret'] : bearer;
+    if (!secretsMatch(headerSecret, config.sessionSecret)) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+  } else {
+    const remote = req.socket?.remoteAddress || '';
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Set E_TA_SESSION_SECRET untuk memperbarui session dari jarak jauh',
+      });
+    }
+  }
+
+  const cookie = req.body?.cookie || req.body?.laravel_session || '';
+  if (!cookie || typeof cookie !== 'string') {
+    return res.status(400).json({ ok: false, error: 'Field "cookie" wajib diisi' });
+  }
+
+  try {
+    await svc.setSessionCookie(cookie);
+    return res.json({
+      ok: true,
+      connected: svc.connected,
+      authMode: svc.authMode,
+      lastLoginAt: svc.lastLoginAt,
+    });
+  } catch (e) {
+    return res.status(401).json({ ok: false, error: e.message });
+  }
+});
+
+// --- Middleware: pastikan session aktif sebelum semua route data di bawah ini ---
+app.use('/api', async (req, res, next) => {
+  try {
+    await svc.connect();
+    next();
+  } catch (e) {
+    res.status(502).json({ error: 'Gagal menghubungkan ke sistem e-TA', detail: e.message });
+  }
 });
 
 // --- Dashboard: jadwal sidang hari ini dari beranda ---
@@ -301,6 +351,7 @@ app.get('/', (req, res) => {
     service: 'e-TA & e-Room FT Unmul REST API',
     endpoints: {
       health: '/api/health',
+      session: 'POST /api/session',
       dashboard: '/api/dashboard',
       'jadwal (search)': '/api/jadwal/sidang?nama=&nim=&prodi=&q=&enrich=',
       'judul (search)': '/api/judul-skripsi?nama=&nim=&q=',
@@ -333,6 +384,17 @@ app.use((err, req, res, next) => {
 app.listen(config.api.port, async () => {
   console.log(`e-TA REST API berjalan di http://localhost:${config.api.port}`);
 
+  if (svc.hasStoredSession()) {
+    svc.connect()
+      .then(() => console.log('[session] Cookie session e-TA terpasang dan aktif'))
+      .catch((e) => console.warn('[session] Cookie session awal gagal diverifikasi:', e.message));
+  }
+
+  if (config.sessionKeepAliveMs > 0) {
+    svc.startKeepAlive(config.sessionKeepAliveMs);
+    console.log(`[session] Keep-alive aktif setiap ${Math.round(config.sessionKeepAliveMs / 60000)} menit`);
+  }
+
   // Bot Telegram: Long polling otomatis berjalan jika TELEGRAM_BOT_TOKEN diset
   if (config.bot.botToken) {
     startPolling().catch((e) => console.error('[bot] Gagal memulai polling:', e.message));
@@ -353,11 +415,13 @@ app.listen(config.api.port, async () => {
 // Penanganan graceful shutdown
 process.on('SIGTERM', () => {
   console.log('Menerima SIGTERM, mematikan server & polling...');
+  svc.stopKeepAlive();
   stopPolling();
   process.exit(0);
 });
 process.on('SIGINT', () => {
   console.log('Menerima SIGINT, mematikan server & polling...');
+  svc.stopKeepAlive();
   stopPolling();
   process.exit(0);
 });
