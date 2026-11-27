@@ -80,6 +80,9 @@ func handleIncomingPesan(chat types.JID, text string, pesan *waE2E.Message) {
 	case "vo", "viewonce", "sekali", "sekali-lihat", "reveal", "r":
 		tanganiVODenganPesan(chat, argumen, pesan)
 		return
+	case "sa", "stikeraudio", "stikersuara", "audiosticker":
+		tanganiStikerAudio(chat, argumen, pesan)
+		return
 	case "hapus", "deleted", "apus":
 		reply = tanganiHapus(chat, argumen)
 	case "detail":
@@ -144,6 +147,8 @@ func teksBantuan() string {
 		"/vo 2 -- pesan sekali lihat kedua terakhir",
 		"/hapus -- daftar pesan yang baru dihapus selama bot online",
 		"/hapus 1 -- buka isi pesan terhapus nomor 1",
+		"/sa -- buat stiker bersuara (kirim/reply video bersuara, tambah 'utuh' agar tidak terpotong)",
+		"/sa audio -- simpan audio/VN untuk digabung ke gambar/stiker dengan /sa (/sa reset untuk hapus)",
 		"/status -- status koneksi API e-TA",
 		"/help -- menu bantuan ini",
 	}, "\n")

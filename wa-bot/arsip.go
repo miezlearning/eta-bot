@@ -315,6 +315,8 @@ func bukaPembungkus(m *waE2E.Message, sudahVO bool) (*waE2E.Message, bool) {
 			isVO = true
 		case cur.GetLottieStickerMessage().GetMessage() != nil:
 			next = cur.GetLottieStickerMessage().GetMessage()
+		case cur.GetAudioStickerMessage().GetMessage() != nil:
+			next = cur.GetAudioStickerMessage().GetMessage()
 		case cur.GetDocumentWithCaptionMessage().GetMessage() != nil:
 			next = cur.GetDocumentWithCaptionMessage().GetMessage()
 		case cur.GetEditedMessage().GetMessage() != nil:
@@ -1098,6 +1100,27 @@ func cariVOByID(chat, id string) (*arsipPesan, bool) {
 			p := salinPesan(item)
 			return &p, true
 		}
+	}
+	return nil, false
+}
+
+func cariTerakhirByID(chat, id string) (*arsipPesan, bool) {
+	if id == "" {
+		return nil, false
+	}
+	arsip.Lock()
+	defer arsip.Unlock()
+	c, ok := arsip.chat[chat]
+	if !ok {
+		return nil, false
+	}
+	if item, ada := c.terakhir[id]; ada {
+		p := salinPesan(item)
+		return &p, true
+	}
+	if item, ada := c.pendingQuote[id]; ada {
+		p := salinPesan(item)
+		return &p, true
 	}
 	return nil, false
 }

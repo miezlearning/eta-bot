@@ -118,6 +118,25 @@ func teksPesan(m *waE2E.Message) string {
 	return m.GetExtendedTextMessage().GetText()
 }
 
+// teksPerintah mengambil teks atau caption media untuk mendeteksi command.
+func teksPerintah(m *waE2E.Message) string {
+	if s := teksPesan(m); s != "" {
+		return s
+	}
+	if m == nil {
+		return ""
+	}
+	switch {
+	case m.GetImageMessage().GetCaption() != "":
+		return m.GetImageMessage().GetCaption()
+	case m.GetVideoMessage().GetCaption() != "":
+		return m.GetVideoMessage().GetCaption()
+	case m.GetDocumentMessage().GetCaption() != "":
+		return m.GetDocumentMessage().GetCaption()
+	}
+	return ""
+}
+
 // eventHandler menangani event koneksi & pesan dari WhatsApp.
 func eventHandler(v interface{}) {
 	switch evt := v.(type) {
@@ -142,7 +161,7 @@ func eventHandler(v interface{}) {
 			return
 		}
 		catatPesanDenganKunci(chatKey, evt, inner)
-		text := teksPesan(inner)
+		text := teksPerintah(inner)
 		if text == "" {
 			return
 		}

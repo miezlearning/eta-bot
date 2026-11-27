@@ -12,7 +12,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/wa-bot .
 
 FROM alpine:3
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata ffmpeg
 COPY --from=build /out/wa-bot /usr/local/bin/wa-bot
 
 WORKDIR /data
