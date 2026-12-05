@@ -15,9 +15,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -48,7 +48,7 @@ const (
 	stikerMaksDurasi       = 10.0
 	stikerMaksAudioByte    = 256_000
 	stikerMaksInputByte    = 16 << 20
-	stikerAudioTTL         = 30 * time.Minute
+	stikerAudioTTL         = 7 * 24 * time.Hour
 	stikerPackDefault      = "Audio Sticker"
 	stikerPublisherDefault = "Bot e-TA"
 )
@@ -60,8 +60,9 @@ type audioStikerTersimpan struct {
 }
 
 var (
-	semStikerAudio   = make(chan struct{}, 2)
-	cacheAudioStiker = struct {
+	semStikerAudio       = make(chan struct{}, 2)
+	pathCacheAudioStiker string
+	cacheAudioStiker     = struct {
 		sync.Mutex
 		perChat map[string]audioStikerTersimpan
 	}{perChat: map[string]audioStikerTersimpan{}}
@@ -149,10 +150,82 @@ func teksBantuanStikerAudio() string {
 		"- `utuh` / `full`: tampilkan gambar utuh tanpa terpotong (contoh: `/sa utuh`)",
 		"- `asli`: pakai suara asli video meski ada audio tersimpan (`/sa asli`)",
 		"- `Pack|Author`: atur nama pack stiker (`/sa Meme|Rizal`)",
+		"- `/sa audio`: simpan audio di chat ini hingga 7 hari",
 		"- `/sa reset`: hapus audio tersimpan di chat ini",
 		"",
 		"Catatan: pemutaran suara stiker didukung di aplikasi WhatsApp HP (Android/iOS), WhatsApp Web biasanya hanya menampilkan stikernya.",
 	}, "\n")
+}
+
+func initCacheAudioStiker(path string) {
+	cacheAudioStiker.Lock()
+	defer cacheAudioStiker.Unlock()
+
+	pathCacheAudioStiker = path
+	cacheAudioStiker.perChat = map[string]audioStikerTersimpan{}
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && logger != nil {
+			logger.Warnf("gagal membaca cache audio stiker %s: %v", path, err)
+		}
+		return
+	}
+	var loaded map[string]audioStikerTersimpan
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		if logger != nil {
+			logger.Warnf("gagal decode cache audio stiker %s: %v", path, err)
+		}
+		return
+	}
+	nowTime := time.Now()
+	for k, ent := range loaded {
+		if k == "" || len(ent.Data) == 0 || nowTime.Sub(ent.DisimpanPada) > stikerAudioTTL {
+			continue
+		}
+		cacheAudioStiker.perChat[k] = ent
+	}
+}
+
+func simpanCacheAudioStikerDiskLocked() {
+	path := pathCacheAudioStiker
+	if path == "" {
+		return
+	}
+	nowTime := time.Now()
+	for k, ent := range cacheAudioStiker.perChat {
+		if nowTime.Sub(ent.DisimpanPada) > stikerAudioTTL {
+			delete(cacheAudioStiker.perChat, k)
+		}
+	}
+	data, err := json.Marshal(cacheAudioStiker.perChat)
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("gagal encode cache audio stiker: %v", err)
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		if logger != nil {
+			logger.Warnf("gagal membuat direktori cache audio stiker: %v", err)
+		}
+		return
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
+		if logger != nil {
+			logger.Warnf("gagal menulis cache audio stiker sementara: %v", err)
+		}
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		if logger != nil {
+			logger.Warnf("gagal mengganti file cache audio stiker: %v", err)
+		}
+	}
 }
 
 func simpanAudioStikerChat(chatKey string, data []byte, detik uint32) {
@@ -167,6 +240,7 @@ func simpanAudioStikerChat(chatKey string, data []byte, detik uint32) {
 		Detik:        detik,
 		DisimpanPada: time.Now(),
 	}
+	simpanCacheAudioStikerDiskLocked()
 	cacheAudioStiker.Unlock()
 }
 
@@ -182,6 +256,7 @@ func ambilAudioStikerChat(chatKey string) (audioStikerTersimpan, bool) {
 	}
 	if time.Since(ent.DisimpanPada) > stikerAudioTTL {
 		delete(cacheAudioStiker.perChat, chatKey)
+		simpanCacheAudioStikerDiskLocked()
 		return audioStikerTersimpan{}, false
 	}
 	salinan := make([]byte, len(ent.Data))
@@ -198,6 +273,9 @@ func hapusAudioStikerChat(chatKey string) bool {
 	defer cacheAudioStiker.Unlock()
 	_, ada := cacheAudioStiker.perChat[chatKey]
 	delete(cacheAudioStiker.perChat, chatKey)
+	if ada {
+		simpanCacheAudioStikerDiskLocked()
+	}
 	return ada
 }
 
@@ -353,7 +431,7 @@ func tanganiStikerAudio(chat types.JID, arg string, pesan *waE2E.Message) {
 			return
 		}
 		simpanAudioStikerChat(chatKey, ogg, detik)
-		kirimBalasan(chat, fmt.Sprintf("Audio disimpan (%d detik, berlaku 30 menit). Sekarang kirim atau reply foto/video/stiker dengan `/sa`.", detik))
+		kirimBalasan(chat, fmt.Sprintf("Audio disimpan (%d detik, berlaku 7 hari, tersimpan meski bot restart). Sekarang kirim atau reply foto/video/stiker dengan `/sa`.", detik))
 		return
 	}
 
@@ -452,17 +530,20 @@ func tanganiStikerAudio(chat types.JID, arg string, pesan *waE2E.Message) {
 	switch vis.jenis {
 	case "sticker":
 		wp, errWP := inspeksiWebP(visRaw)
+		if errWP == nil && !opsi.CustomMeta {
+			if exifMeta, errExif := bacaExifWebP(visRaw); errExif == nil {
+				if pName, ok := exifMeta["sticker-pack-name"].(string); ok && strings.TrimSpace(pName) != "" {
+					pack = pName
+					if pAuth, okA := exifMeta["sticker-pack-publisher"].(string); okA {
+						author = pAuth
+					}
+				}
+			}
+		}
 		if errWP == nil && wp.Width == stikerUkuran && wp.Height == stikerUkuran &&
 			((wp.Animated && len(visRaw) <= stikerMaksAnimasi) || (!wp.Animated && len(visRaw) <= stikerMaksStatis)) {
 			webpBytes = visRaw
 			isAnimated = wp.Animated
-			if opsi.CustomMeta {
-				if withExif, errExif := sisipkanExifWebP(visRaw, pack, author); errExif == nil {
-					if (isAnimated && len(withExif) <= stikerMaksAnimasi) || (!isAnimated && len(withExif) <= stikerMaksStatis) {
-						webpBytes = withExif
-					}
-				}
-			}
 			if wp.DurationMs > 0 {
 				durasiVid = float64(wp.DurationMs) / 1000.0
 			}
@@ -513,7 +594,27 @@ func tanganiStikerAudio(chat types.JID, arg string, pesan *waE2E.Message) {
 		}
 	}
 
-	if err := kirimStikerAudio(ctx, chat, webpBytes, isAnimated, oggBytes, detikAudio); err != nil {
+	webpFinal, err := siapkanWebPStikerAudio(webpBytes, pack, author, oggBytes, detikAudio)
+	if err == nil && len(webpFinal) > stikerMaksAnimasi && vis.jenis == "sticker" {
+		if isAnimated {
+			webpBytes, _, _, err = konversiVideoWebP(ctx, dir, visRaw, opsi.Utuh, pack, author)
+		} else {
+			webpBytes, err = konversiGambarWebP(ctx, dir, visRaw, opsi.Utuh, pack, author)
+		}
+		if err == nil {
+			webpFinal, err = siapkanWebPStikerAudio(webpBytes, pack, author, oggBytes, detikAudio)
+		}
+	}
+	if err != nil {
+		kirimBalasan(chat, "Gagal menyiapkan stiker audio: "+err.Error())
+		return
+	}
+	if len(webpFinal) > stikerMaksAnimasi {
+		kirimBalasan(chat, "Gagal menyiapkan stiker audio: ukuran stiker melebihi 500 KB setelah metadata")
+		return
+	}
+
+	if err := kirimStikerAudio(ctx, chat, webpFinal, true, oggBytes, detikAudio); err != nil {
 		logger.Errorf("gagal mengirim stiker audio: %v", err)
 		kirimBalasan(chat, "Gagal mengirim stiker audio: "+err.Error())
 	}
@@ -870,7 +971,7 @@ func konversiGambarWebP(ctx context.Context, dir string, input []byte, utuh bool
 		if err != nil {
 			return nil, err
 		}
-		final, err := sisipkanExifWebP(raw, pack, author)
+		final, err := sisipkanExifWebP(raw, pack, author, "")
 		if err != nil {
 			return nil, err
 		}
@@ -1088,7 +1189,7 @@ func konversiVideoWebP(ctx context.Context, dir string, input []byte, utuh bool,
 		return staticBytes, false, durasi, nil
 	}
 
-	final, err := sisipkanExifWebP(chosen, pack, author)
+	final, err := sisipkanExifWebP(chosen, pack, author, "")
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -1111,6 +1212,12 @@ type infoWebP struct {
 
 func readUint24LE(b []byte) int {
 	return int(b[0]) | int(b[1])<<8 | int(b[2])<<16
+}
+
+func writeUint24LE(dst []byte, v int) {
+	dst[0] = byte(v)
+	dst[1] = byte(v >> 8)
+	dst[2] = byte(v >> 16)
 }
 
 func inspeksiWebP(data []byte) (infoWebP, error) {
@@ -1183,17 +1290,154 @@ func buatChunkRIFF(ctype string, payload []byte) []byte {
 	return out
 }
 
-func randomUUIDString() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
+func hitungSoundSHA256(oggBytes []byte) string {
+	if len(oggBytes) == 0 {
+		return ""
 	}
-	b[6] = (b[6] & 0x0f) | 0x40
+	sum := sha256.Sum256(oggBytes)
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func buatPackID(packName, publisher string) string {
+	sum := sha256.Sum256([]byte("wa-bot-pack:" + packName + "\x00" + publisher))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x50
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func sisipkanExifWebP(webp []byte, packName, publisher string) ([]byte, error) {
+func pastikanWebPAnimasi(webp []byte, durasiMs int) ([]byte, error) {
+	info, err := inspeksiWebP(webp)
+	if err != nil {
+		return nil, err
+	}
+	if info.Animated && info.Frames >= 1 {
+		salinan := make([]byte, len(webp))
+		copy(salinan, webp)
+		return salinan, nil
+	}
+	if durasiMs < 1000 {
+		durasiMs = 1000
+	}
+	if durasiMs > 10000 {
+		durasiMs = 10000
+	}
+
+	var frameChunks [][]byte
+	var iccpChunk, exifChunk, xmpChunk []byte
+	hasAlpha := false
+	hasBitstream := false
+
+	offset := 12
+	for offset < len(webp) {
+		ctype := string(webp[offset : offset+4])
+		size := int(binary.LittleEndian.Uint32(webp[offset+4 : offset+8]))
+		end := offset + 8 + size + (size % 2)
+		rawChunk := make([]byte, end-offset)
+		copy(rawChunk, webp[offset:end])
+
+		switch ctype {
+		case "VP8X":
+			if size >= 1 && (webp[offset+8]&0x10) != 0 {
+				hasAlpha = true
+			}
+		case "ALPH":
+			hasAlpha = true
+			frameChunks = append(frameChunks, rawChunk)
+		case "VP8L":
+			hasAlpha = true
+			hasBitstream = true
+			frameChunks = append(frameChunks, rawChunk)
+		case "VP8 ":
+			hasBitstream = true
+			frameChunks = append(frameChunks, rawChunk)
+		case "ICCP":
+			iccpChunk = rawChunk
+		case "EXIF":
+			exifChunk = rawChunk
+		case "XMP ":
+			xmpChunk = rawChunk
+		}
+		offset = end
+	}
+	if !hasBitstream {
+		return nil, errors.New("chunk gambar WebP (VP8/VP8L) tidak ditemukan")
+	}
+
+	vp8x := make([]byte, 10)
+	vp8x[0] = 0x02 // Animation
+	if hasAlpha {
+		vp8x[0] |= 0x10
+	}
+	if len(iccpChunk) > 0 {
+		vp8x[0] |= 0x20
+	}
+	if len(exifChunk) > 0 {
+		vp8x[0] |= 0x08
+	}
+	if len(xmpChunk) > 0 {
+		vp8x[0] |= 0x04
+	}
+	writeUint24LE(vp8x[4:7], info.Width-1)
+	writeUint24LE(vp8x[7:10], info.Height-1)
+	vp8xChunk := buatChunkRIFF("VP8X", vp8x)
+
+	animChunk := buatChunkRIFF("ANIM", make([]byte, 6))
+
+	frameLen := 0
+	for _, fc := range frameChunks {
+		frameLen += len(fc)
+	}
+	anmfPayload := make([]byte, 16+frameLen)
+	writeUint24LE(anmfPayload[6:9], info.Width-1)
+	writeUint24LE(anmfPayload[9:12], info.Height-1)
+	writeUint24LE(anmfPayload[12:15], durasiMs)
+	pos := 16
+	for _, fc := range frameChunks {
+		copy(anmfPayload[pos:], fc)
+		pos += len(fc)
+	}
+	anmfChunk := buatChunkRIFF("ANMF", anmfPayload)
+
+	var outChunks [][]byte
+	outChunks = append(outChunks, vp8xChunk)
+	if len(iccpChunk) > 0 {
+		outChunks = append(outChunks, iccpChunk)
+	}
+	outChunks = append(outChunks, animChunk, anmfChunk)
+	if len(exifChunk) > 0 {
+		outChunks = append(outChunks, exifChunk)
+	}
+	if len(xmpChunk) > 0 {
+		outChunks = append(outChunks, xmpChunk)
+	}
+
+	bodyLen := 4
+	for _, c := range outChunks {
+		bodyLen += len(c)
+	}
+	out := make([]byte, 8+bodyLen)
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(bodyLen))
+	copy(out[8:12], "WEBP")
+	writePos := 12
+	for _, c := range outChunks {
+		copy(out[writePos:], c)
+		writePos += len(c)
+	}
+	return out, nil
+}
+
+func siapkanWebPStikerAudio(webp []byte, pack, author string, oggBytes []byte, detikAudio uint32) ([]byte, error) {
+	anim, err := pastikanWebPAnimasi(webp, int(detikAudio)*1000)
+	if err != nil {
+		return nil, err
+	}
+	return sisipkanExifWebP(anim, pack, author, hitungSoundSHA256(oggBytes))
+}
+
+func sisipkanExifWebP(webp []byte, packName, publisher, soundSHA256 string) ([]byte, error) {
 	info, err := inspeksiWebP(webp)
 	if err != nil {
 		return nil, err
@@ -1203,15 +1447,17 @@ func sisipkanExifWebP(webp []byte, packName, publisher string) ([]byte, error) {
 	}
 
 	meta := struct {
-		PackID    string   `json:"sticker-pack-id"`
-		PackName  string   `json:"sticker-pack-name"`
-		Publisher string   `json:"sticker-pack-publisher"`
-		Emojis    []string `json:"emojis"`
+		PackID      string   `json:"sticker-pack-id"`
+		PackName    string   `json:"sticker-pack-name"`
+		Publisher   string   `json:"sticker-pack-publisher"`
+		Emojis      []string `json:"emojis"`
+		SoundSHA256 string   `json:"sound-sha256,omitempty"`
 	}{
-		PackID:    randomUUIDString(),
-		PackName:  packName,
-		Publisher: publisher,
-		Emojis:    []string{""},
+		PackID:      buatPackID(packName, publisher),
+		PackName:    packName,
+		Publisher:   publisher,
+		Emojis:      []string{""},
+		SoundSHA256: soundSHA256,
 	}
 	jsonBytes, err := json.Marshal(meta)
 	if err != nil {
@@ -1300,8 +1546,13 @@ func bacaExifWebP(webp []byte) (map[string]any, error) {
 			if size < 22 {
 				return nil, errors.New("EXIF terlalu pendek")
 			}
-			jsonLen := int(binary.LittleEndian.Uint32(webp[body+14 : body+18]))
-			if 22+jsonLen > size {
+			var jsonLen int
+			if string(webp[body:body+2]) == "MM" {
+				jsonLen = int(binary.BigEndian.Uint32(webp[body+14 : body+18]))
+			} else {
+				jsonLen = int(binary.LittleEndian.Uint32(webp[body+14 : body+18]))
+			}
+			if jsonLen < 0 || 22+jsonLen > size {
 				return nil, errors.New("panjang JSON EXIF tidak valid")
 			}
 			var out map[string]any

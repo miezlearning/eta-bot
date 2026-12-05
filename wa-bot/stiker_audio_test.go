@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -316,5 +318,248 @@ func TestKonversiFFmpegDanWebPExif(t *testing.T) {
 		if err != nil || meta["sticker-pack-name"] != "Foto Pack" || meta["sticker-pack-publisher"] != "Author" {
 			t.Errorf("EXIF gambar WebP salah: meta=%v err=%v", meta, err)
 		}
+
+		// 4. Finalisasi stiker audio dari gambar statis harus jadi single-frame animated WebP + sound-sha256
+		animStatic, err := siapkanWebPStikerAudio(webpImg, "Foto Pack", "Author", ogg, detik)
+		if err != nil {
+			t.Fatalf("siapkanWebPStikerAudio(gambar utuh=%v) gagal: %v", utuh, err)
+		}
+		if len(animStatic) > stikerMaksAnimasi {
+			t.Errorf("stiker audio statis melebihi 500 KB: %d", len(animStatic))
+		}
+		wpAnim, err := inspeksiWebP(animStatic)
+		if err != nil || !wpAnim.Animated || wpAnim.Frames < 1 || wpAnim.Width != 512 || wpAnim.Height != 512 {
+			t.Errorf("single-frame animated WebP tidak valid (utuh=%v): %+v err=%v", utuh, wpAnim, err)
+		}
+		metaAnim, err := bacaExifWebP(animStatic)
+		wantSoundHash := base64.StdEncoding.EncodeToString(func() []byte { s := sha256.Sum256(ogg); return s[:] }())
+		if err != nil || metaAnim["sound-sha256"] != wantSoundHash {
+			t.Errorf("sound-sha256 EXIF gambar tidak cocok: got=%v want=%s err=%v", metaAnim["sound-sha256"], wantSoundHash, err)
+		}
+		verifikasiWebPAnimasiTunggal(t, ctx, dir, animStatic)
+	}
+
+	// 5. Finalisasi stiker audio dari video animasi harus menyertakan sound-sha256
+	webpVid, _, _, err := konversiVideoWebP(ctx, dir, vidData, false, "Video Pack", "Bot")
+	if err != nil {
+		t.Fatalf("konversiVideoWebP gagal: %v", err)
+	}
+	animVid, err := siapkanWebPStikerAudio(webpVid, "Video Pack", "Bot", ogg, detik)
+	if err != nil {
+		t.Fatalf("siapkanWebPStikerAudio(video) gagal: %v", err)
+	}
+	metaVid, err := bacaExifWebP(animVid)
+	wantSoundHash := hitungSoundSHA256(ogg)
+	if err != nil || metaVid["sound-sha256"] != wantSoundHash || metaVid["sticker-pack-name"] != "Video Pack" {
+		t.Errorf("EXIF video stiker audio salah: meta=%v wantHash=%s err=%v", metaVid, wantSoundHash, err)
+	}
+}
+
+func verifikasiWebPAnimasiTunggal(t *testing.T, ctx context.Context, dir string, data []byte) {
+	t.Helper()
+	if len(data) < 12 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		t.Fatalf("header RIFF/WEBP tidak valid")
+	}
+	var order []string
+	var anmfPayload []byte
+	offset := 12
+	for offset+8 <= len(data) {
+		ctype := string(data[offset : offset+4])
+		size := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+		body := offset + 8
+		pad := size % 2
+		if body+size+pad > len(data) {
+			t.Fatalf("chunk %s melewati batas file", ctype)
+		}
+		order = append(order, ctype)
+		switch ctype {
+		case "VP8X":
+			if size != 10 {
+				t.Fatalf("ukuran VP8X = %d, mau 10", size)
+			}
+			flags := data[body]
+			if flags&0x02 == 0 || flags&0x08 == 0 {
+				t.Errorf("flag VP8X harus set animation(0x02) & exif(0x08), got 0x%02x", flags)
+			}
+			if w := readUint24LE(data[body+4:body+7]) + 1; w != stikerUkuran {
+				t.Errorf("lebar VP8X = %d, mau %d", w, stikerUkuran)
+			}
+			if h := readUint24LE(data[body+7:body+10]) + 1; h != stikerUkuran {
+				t.Errorf("tinggi VP8X = %d, mau %d", h, stikerUkuran)
+			}
+		case "ANIM":
+			if size != 6 {
+				t.Errorf("ukuran ANIM = %d, mau 6", size)
+			}
+		case "ANMF":
+			if size < 24 {
+				t.Fatalf("ukuran ANMF terlalu kecil: %d", size)
+			}
+			anmfPayload = data[body : body+size]
+			if fw := readUint24LE(anmfPayload[6:9]) + 1; fw != stikerUkuran {
+				t.Errorf("lebar frame ANMF = %d, mau %d", fw, stikerUkuran)
+			}
+			if fh := readUint24LE(anmfPayload[9:12]) + 1; fh != stikerUkuran {
+				t.Errorf("tinggi frame ANMF = %d, mau %d", fh, stikerUkuran)
+			}
+			if dur := readUint24LE(anmfPayload[12:15]); dur < 1000 {
+				t.Errorf("durasi ANMF = %d ms, mau >= 1000", dur)
+			}
+		}
+		offset = body + size + pad
+	}
+	if offset != len(data) {
+		t.Fatalf("sisa byte setelah chunk WebP: offset=%d len=%d", offset, len(data))
+	}
+	if len(order) < 4 || order[0] != "VP8X" || order[1] != "ANIM" || order[2] != "ANMF" || order[len(order)-1] != "EXIF" {
+		t.Errorf("urutan chunk WebP animasi tunggal tidak sesuai: %v", order)
+	}
+
+	// Validasi sub-chunk di dalam ANMF (mulai byte 16) dan pastikan bitstream frame valid saat diekstrak ke still WebP.
+	inner := anmfPayload[16:]
+	innerOff := 0
+	var frameChunks [][]byte
+	hasAlpha := false
+	hasBitstream := false
+	for innerOff+8 <= len(inner) {
+		ctype := string(inner[innerOff : innerOff+4])
+		size := int(binary.LittleEndian.Uint32(inner[innerOff+4 : innerOff+8]))
+		end := innerOff + 8 + size + (size % 2)
+		if end > len(inner) {
+			t.Fatalf("sub-chunk %s di ANMF melewati batas (%d > %d)", ctype, end, len(inner))
+		}
+		switch ctype {
+		case "ALPH":
+			hasAlpha = true
+		case "VP8L":
+			hasAlpha = true
+			hasBitstream = true
+		case "VP8 ":
+			hasBitstream = true
+		}
+		frameChunks = append(frameChunks, inner[innerOff:end])
+		innerOff = end
+	}
+	if innerOff != len(inner) {
+		t.Fatalf("sub-chunk ANMF tidak berakhir tepat: off=%d len=%d", innerOff, len(inner))
+	}
+	if !hasBitstream {
+		t.Fatal("tidak ditemukan bitstream VP8/VP8L di dalam ANMF")
+	}
+
+	var stillChunks [][]byte
+	if hasAlpha {
+		vp8x := make([]byte, 10)
+		vp8x[0] = 0x10
+		writeUint24LE(vp8x[4:7], stikerUkuran-1)
+		writeUint24LE(vp8x[7:10], stikerUkuran-1)
+		stillChunks = append(stillChunks, buatChunkRIFF("VP8X", vp8x))
+	}
+	stillChunks = append(stillChunks, frameChunks...)
+	bodyLen := 4
+	for _, c := range stillChunks {
+		bodyLen += len(c)
+	}
+	still := make([]byte, 8+bodyLen)
+	copy(still[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(still[4:8], uint32(bodyLen))
+	copy(still[8:12], "WEBP")
+	pos := 12
+	for _, c := range stillChunks {
+		copy(still[pos:], c)
+		pos += len(c)
+	}
+	extractedPath := filepath.Join(dir, "extracted_frame.webp")
+	if err := os.WriteFile(extractedPath, still, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execFFmpeg(ctx, "-loglevel", "error", "-i", extractedPath, "-f", "null", "-"); err != nil {
+		t.Errorf("ffmpeg gagal decode bitstream frame dari ANMF: %v", err)
+	}
+}
+
+func TestCacheAudioStikerPersistensi(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "sub", "stiker_audio_cache.json")
+
+	t.Cleanup(func() {
+		initCacheAudioStiker("")
+	})
+
+	initCacheAudioStiker(cachePath)
+	sampel := []byte("OggS-fake-opus-payload")
+	simpanAudioStikerChat("628123456@s.whatsapp.net", sampel, 4)
+
+	// Reset in-memory map lalu muat ulang dari disk.
+	cacheAudioStiker.Lock()
+	cacheAudioStiker.perChat = map[string]audioStikerTersimpan{}
+	cacheAudioStiker.Unlock()
+
+	initCacheAudioStiker(cachePath)
+	got, ok := ambilAudioStikerChat("628123456@s.whatsapp.net")
+	if !ok {
+		t.Fatal("audio tersimpan tidak termuat kembali dari disk")
+	}
+	if string(got.Data) != string(sampel) || got.Detik != 4 {
+		t.Errorf("data cache tidak cocok: got=(%q, %d), want=(%q, 4)", string(got.Data), got.Detik, string(sampel))
+	}
+
+	// Hapus harus ikut menghapus dari file di disk.
+	if !hapusAudioStikerChat("628123456@s.whatsapp.net") {
+		t.Fatal("hapusAudioStikerChat harus mengembalikan true")
+	}
+	initCacheAudioStiker(cachePath)
+	if _, ok := ambilAudioStikerChat("628123456@s.whatsapp.net"); ok {
+		t.Error("audio yang sudah dihapus masih muncul setelah reload disk")
+	}
+
+	// Entri yang sudah lewat stikerAudioTTL harus terbuang saat load.
+	cacheAudioStiker.Lock()
+	cacheAudioStiker.perChat["expired@s.whatsapp.net"] = audioStikerTersimpan{
+		Data:         []byte("lama"),
+		Detik:        2,
+		DisimpanPada: time.Now().Add(-stikerAudioTTL - time.Hour),
+	}
+	simpanCacheAudioStikerDiskLocked()
+	cacheAudioStiker.Unlock()
+
+	initCacheAudioStiker(cachePath)
+	if _, ok := ambilAudioStikerChat("expired@s.whatsapp.net"); ok {
+		t.Error("entri kadaluarsa seharusnya terbuang saat initCacheAudioStiker")
+	}
+}
+
+func TestBacaExifBigEndian(t *testing.T) {
+	// Bangun WebP minimal valid dengan EXIF bertipe big-endian ("MM").
+	vp8 := make([]byte, 10)
+	// Keyframe VP8: 3 bytes frame tag + 0x9d 0x01 0x2a + width (512) + height (512)
+	vp8[3], vp8[4], vp8[5] = 0x9d, 0x01, 0x2a
+	binary.LittleEndian.PutUint16(vp8[6:8], 512)
+	binary.LittleEndian.PutUint16(vp8[8:10], 512)
+
+	jsonPayload := []byte(`{"sticker-pack-id":"p1","sound-sha256":"abc123=="}`)
+	tiff := []byte{
+		0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08,
+		0x00, 0x01, 0x57, 0x41, 0x00, 0x07, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x16,
+	}
+	binary.BigEndian.PutUint32(tiff[14:18], uint32(len(jsonPayload)))
+	exifChunk := buatChunkRIFF("EXIF", append(tiff, jsonPayload...))
+	vp8Chunk := buatChunkRIFF("VP8 ", vp8)
+
+	bodyLen := 4 + len(vp8Chunk) + len(exifChunk)
+	webp := make([]byte, 8+bodyLen)
+	copy(webp[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(webp[4:8], uint32(bodyLen))
+	copy(webp[8:12], "WEBP")
+	copy(webp[12:], vp8Chunk)
+	copy(webp[12+len(vp8Chunk):], exifChunk)
+
+	meta, err := bacaExifWebP(webp)
+	if err != nil {
+		t.Fatalf("bacaExifWebP big-endian gagal: %v", err)
+	}
+	if meta["sound-sha256"] != "abc123==" {
+		t.Errorf("sound-sha256 = %v, want abc123==", meta["sound-sha256"])
 	}
 }

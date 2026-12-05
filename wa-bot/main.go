@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -179,6 +180,7 @@ func main() {
 	logLevel := strings.ToUpper(getenv("WA_LOG", "WARN"))
 
 	logger = waLog.Stdout("Bot", logLevel, true)
+	initCacheAudioStiker(filepath.Join(filepath.Dir(dbPath), "stiker_audio_cache.json"))
 
 	fmt.Println("+---------------------------------------------+")
 	fmt.Println("| Bot WhatsApp e-TA (/jadwal) -- whatsmeow    |")
